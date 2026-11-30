@@ -1,0 +1,15 @@
+[project]
+name = "dad-hardener"
+version = "0.1.0"
+description = "Source-to-source C hardening against dynamic reverse engineering (Sabri, ETASR 16(3), 2026)"
+requires-python = ">=3.8"
+
+[project.scripts]
+dad-hardener = "dad_hardener.harden:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["dad_hardener*"]
