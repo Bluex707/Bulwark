@@ -30,7 +30,6 @@ hand-wiring the checks into each project.
 ## Install
 
 ```bash
-cd dad_hardener
 python3 -m pip install -e .
 ```
 
