@@ -86,3 +86,5 @@ if (g_dad_confidence_score >= DAD_THRESHOLD_HIGH) {
 If the score is `>= DAD_THRESHOLD_HIGH` at startup, the process exits immediately. This global startup policy is separate from the per-function `DAD_PROTECT` actions described above.
 
 ![Screenshot of the logs printed when running inside a debugger](screenshots/1.png)
+
+![Screenshot of the logs printed when running inside a debugger close up](screenshots/2.png)
