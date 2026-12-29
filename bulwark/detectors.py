@@ -263,7 +263,36 @@ static int protect_check_debugger_process(void) {
 }
 """),
 
-
+    
+    Detector(
+        key="debugger_fingerprints",
+        label="Debugger modules in parent",
+        category="debug", weight=5,
+        group="unusual_parent", schedule="startup", helpers=("processes", "parent", "modules"),
+        call="protect_check_debugger_fingerprints()",
+        code=r"""
+static int protect_check_debugger_fingerprints(void) {
+    static const wchar_t *const names[] = {
+        L"x64dbg.dll", L"x64gui.dll", L"x32dbg.dll", L"x32gui.dll", L"dbgeng.dll"
+    };
+    wchar_t parent[MAX_PATH];
+    DWORD pid;
+    MODULEENTRY32W me;
+    int found = protect_parent(&pid, parent);
+    if (found <= 0) return found;
+    HANDLE snap = protect_module_snapshot(pid);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    me.dwSize = sizeof(me);
+    found = 0;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            found = protect_name_matches(me.szModule, names, (int)(sizeof(names) / sizeof(names[0])));
+        } while (!found && Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return found;
+}
+"""),
 
     Detector(
         key="parent_process",
@@ -361,6 +390,152 @@ static int protect_check_frida_module(void) {
         } while (!found && Module32NextW(snap, &me));
     }
     CloseHandle(snap);
+    return found;
+}
+"""),
+
+    
+    Detector(
+        key="frida_dbi_fingerprints",
+        label="Frida agent fingerprints",
+        category="instrumentation",
+        weight=5, #i'm not sure about the weight
+        group="frida_in_process",
+        helpers=("modules", "memory"),
+        call="protect_check_frida_dbi_fingerprints()",
+        code=r"""
+static const char *const protect_frida_exports[] = {
+    "frida_agent_main", "frida_gadget_wait_for_permission_to_resume"
+};
+
+static int protect_find_text(const unsigned char *data, size_t size, const char *text) {
+    size_t length = strlen(text);
+    const unsigned char *end = data + size;
+    while ((size_t)(end - data) >= length) {
+        data = (const unsigned char *)memchr(data, text[0], (size_t)(end - data) - length + 1);
+        if (!data) return 0;
+        if (memcmp(data, text, length) == 0) return 1;
+        data++;
+    }
+    return 0;
+}
+
+static int protect_scan_allocation(unsigned char *allocation, unsigned char *buffer, size_t capacity) {
+    MEMORY_BASIC_INFORMATION info;
+    unsigned char *at = allocation;
+    while (VirtualQuery(at, &info, sizeof(info)) && info.AllocationBase == allocation) {
+        unsigned char *base = (unsigned char *)info.BaseAddress;
+        if (info.State == MEM_COMMIT && !(info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+            size_t offset = 0;
+            while (offset < info.RegionSize) {
+                size_t size = info.RegionSize - offset;
+                if (size > capacity) size = capacity;
+                if (protect_read(base + offset, buffer, size)) {
+                    if (protect_find_text(buffer, size, protect_frida_exports[0]) ||
+                        protect_find_text(buffer, size, protect_frida_exports[1])) return 1;
+                }
+                if (size < capacity) break;
+                offset += size - 64;
+            }
+        }
+        at = base + info.RegionSize;
+    }
+    return 0;
+}
+
+static int protect_check_frida_dbi_fingerprints(void) {
+    enum { CAPACITY = 65536 };
+    HANDLE snap = protect_module_snapshot(GetCurrentProcessId());
+    MODULEENTRY32W me;
+    MEMORY_BASIC_INFORMATION info;
+    unsigned char *at = NULL, *scanned = NULL, *buffer;
+    int found = 0;
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            HMODULE module = NULL;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                    (LPCWSTR)(void *)me.modBaseAddr, &module)) continue;
+            if (GetProcAddress(module, protect_frida_exports[0]) ||
+                GetProcAddress(module, protect_frida_exports[1])) found = 1;
+            FreeLibrary(module);
+        } while (!found && Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    if (found) return 1;
+
+    buffer = (unsigned char *)malloc(CAPACITY);
+    if (!buffer) return -1;
+    while (!found && VirtualQuery(at, &info, sizeof(info))) {
+        unsigned char *next = (unsigned char *)info.BaseAddress + info.RegionSize;
+        HMODULE owner = NULL;
+        if (info.State == MEM_COMMIT && info.AllocationBase != scanned &&
+            (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+            !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)info.BaseAddress, &owner)) {
+            scanned = (unsigned char *)info.AllocationBase;
+            found = protect_scan_allocation(scanned, buffer, CAPACITY);
+        }
+        if (next <= at) break;
+        at = next;
+    }
+    free(buffer);
+    return found;
+}
+"""),
+
+    
+    Detector(
+        key="frida_port",
+        label="Frida listening port",
+        category="instrumentation",
+        weight=2,
+        group="frida_on_machine",
+        call="protect_check_frida_port()",
+        code=r"""
+typedef struct {
+    DWORD state, local_address, local_port, remote_address, remote_port, process;
+} protect_tcp_row_t;
+
+typedef struct {
+    DWORD count;
+    protect_tcp_row_t rows[1];
+} protect_tcp_table_t;
+
+typedef DWORD (WINAPI *protect_get_tcp_table_t)(void *, DWORD *, BOOL, ULONG, int, ULONG);
+
+static int protect_check_frida_port(void) {
+    static protect_get_tcp_table_t get_table;
+    protect_tcp_table_t *table = NULL;
+    DWORD size = 0, status = ERROR_INSUFFICIENT_BUFFER;
+    int found = 0;
+    if (!get_table) {
+        HMODULE library = LoadLibraryExW(L"iphlpapi.dll", NULL, 0x00000800);
+        if (library) get_table = (protect_get_tcp_table_t)(void *)GetProcAddress(library, "GetExtendedTcpTable");
+        if (!get_table) return -1;
+    }
+    for (int attempt = 0; attempt < 5 && status == ERROR_INSUFFICIENT_BUFFER; attempt++) {
+        free(table);
+        table = NULL;
+        if (size) {
+            size += 1024;
+            table = (protect_tcp_table_t *)malloc(size);
+            if (!table) return -1;
+        }
+        status = get_table(table, &size, FALSE, 2, 3, 0);
+    }
+    if (status != NO_ERROR || !table) {
+        free(table);
+        return -1;
+    }
+    for (DWORD i = 0; i < table->count && !found; i++) {
+        DWORD raw = table->rows[i].local_port;
+        DWORD port = ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF);
+        if (port == 27042 || port == 27052) found = 1;
+    }
+    free(table);
     return found;
 }
 """),
