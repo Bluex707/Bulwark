@@ -11,327 +11,376 @@
 
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import Tuple
 
 
-@dataclass
+@dataclass(frozen=True)
 class Detector:
     key: str
     label: str
     category: str
     weight: int
-    includes: List[str]
-    globals_code: str
-    function_code: str
-    call_expr: str
+    call: str
+    code: str
+    helpers: Tuple[str,...]=()
+    group: str =""
+    schedule: str ="full"
+
+HELPERS ={}
 
 
-DAD_LOG_HELPER = r"""
-static void dad_log(const char *fmt, ...) {
-#if DAD_VERBOSE
-    va_list args;
-    va_start(args, fmt);
-    vprintf(fmt, args);
-    va_end(args);
-#else
-    (void)fmt;
-#endif
-}
-"""
-
-_PARENT_HELPER = r"""
-static DWORD dad_get_parent_pid(DWORD pid) {
-    DWORD parent = 0;
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return 0;
-
-    PROCESSENTRY32 pe;
-    pe.dwSize = sizeof(PROCESSENTRY32);
-
-    if (Process32First(snapshot, &pe)) {
-        do {
-            if (pe.th32ProcessID == pid) {
-                parent = pe.th32ParentProcessID;
-                break;
-            }
-        } while (Process32Next(snapshot, &pe));
-    }
-    CloseHandle(snapshot);
-    return parent;
-}
-"""
-
-_HOOK_HELPERS = r"""
-static int dad_addr_in_module(void *addr, HMODULE mod) {
-    MODULEINFO mi;
-    if (!mod || !GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi)))
-        return 0;
-    BYTE *b = (BYTE *)mi.lpBaseOfDll;
-    return ((BYTE *)addr >= b && (BYTE *)addr < b + mi.SizeOfImage);
-}
-
-static void *dad_resolve_jump(void *func) {
-    BYTE *p = (BYTE *)func;
-    /* JMP rel32 */
-    if (p[0] == 0xE9) {
-        int32_t off = *(int32_t *)(p + 1);
-        return p + 5 + off;
-    }
-    /* JMP [RIP+imm32] */
-    if (p[0] == 0xFF && p[1] == 0x25) {
-        int32_t off = *(int32_t *)(p + 2);
-        void **ptr = (void **)(p + 6 + off);
-        return *ptr;
-    }
-    return NULL;
-}
-
-static int dad_check_function(const char *name, HMODULE mod, HMODULE trusted1, HMODULE trusted2) {
-    FARPROC f = GetProcAddress(mod, name);
-    if (!f) return 0;
-
-    BYTE *p = (BYTE *)f;
-    void *target = dad_resolve_jump(p);
-    if (!target) return 0; /* no redirection -> not hooked */
-
-    if (!dad_addr_in_module(target, trusted1) && !dad_addr_in_module(target, trusted2)) {
-        dad_log("[DAD] inline hook detected on %s\n", name);
-        return 1; /* target lies outside trusted system modules -> hook */
+HELPERS["processes"] = r"""
+static int protect_name_matches(const wchar_t *name, const wchar_t *const *list, int count) {
+    for (int i = 0; i < count; i++) {
+        size_t n = wcslen(list[i]);
+        if (n && list[i][n - 1] == L'*') {
+            if (_wcsnicmp(name, list[i], n - 1) == 0) return 1;
+        } else if (_wcsicmp(name, list[i]) == 0) {
+            return 1;
+        }
     }
     return 0;
 }
+
+static int protect_process_running(const wchar_t *const *list, int count) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    int result = Process32FirstW(snap, &pe) ? 0 : -1;
+    if (result == 0) {
+        do {
+            if (protect_name_matches(pe.szExeFile, list, count)) result = 1;
+        } while (result == 0 && Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return result;
+}
 """
 
 
-DETECTORS = {
 
-    "api_debugger": Detector(
+HELPERS["parent"] = r"""
+static int protect_parent(DWORD *pid, wchar_t *name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    PROCESSENTRY32W pe;
+    DWORD self = GetCurrentProcessId();
+    int found = 0;
+    *pid = 0;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == self) { *pid = pe.th32ParentProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    pe.dwSize = sizeof(pe);
+    if (*pid && Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == *pid) {
+                lstrcpynW(name, pe.szExeFile, MAX_PATH);
+                found = 1;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+"""
+
+
+HELPERS["modules"] = r"""
+static HANDLE protect_module_snapshot(DWORD pid) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) return snap;
+        if (GetLastError() != ERROR_BAD_LENGTH) break;
+        Sleep(1);
+    }
+    return INVALID_HANDLE_VALUE;
+}
+"""
+
+
+HELPERS["hooks"] = r"""
+static int protect_jump_target(const unsigned char *function, void **target) {
+    unsigned char p[16];
+    int32_t rel;
+    if (!protect_read(function, p, sizeof(p))) return -1;
+    if (p[0] == 0xE9 || p[0] == 0xE8) {
+        memcpy(&rel, p + 1, sizeof(rel));
+        *target = (void *)(function + 5 + rel);
+        return 1;
+    }
+#if defined(_M_X64) || defined(__x86_64__)
+    int prefix = p[0] == 0x48 ? 1 : 0;
+    if (p[prefix] == 0xFF && p[prefix + 1] == 0x25) {
+        memcpy(&rel, p + prefix + 2, sizeof(rel));
+        return protect_read(function + prefix + 6 + rel, target, sizeof(*target)) ? 1 : -1;
+    }
+    if (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0) {
+        memcpy(target, p + 2, sizeof(*target));
+        return 1;
+    }
+    return 0;
+#elif defined(_M_IX86) || defined(__i386__)
+    if (p[0] == 0xFF && p[1] == 0x25) {
+        void *slot;
+        memcpy(&slot, p + 2, sizeof(slot));
+        return protect_read(slot, target, sizeof(*target)) ? 1 : -1;
+    }
+    if ((p[0] == 0xB8 && p[5] == 0xFF && p[6] == 0xE0) || (p[0] == 0x68 && p[5] == 0xC3)) {
+        memcpy(target, p + 1, sizeof(*target));
+        return 1;
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+static int protect_function_hooked(HMODULE module, const char *name) {
+    FARPROC function = GetProcAddress(module, name);
+    void *target = NULL;
+    HMODULE owner = NULL;
+    if (!function) return -1;
+    int jump = protect_jump_target((const unsigned char *)(uintptr_t)function, &target);
+    if (jump <= 0) return jump;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)target, &owner) &&
+        (owner == GetModuleHandleW(L"kernel32.dll") || owner == GetModuleHandleW(L"kernelbase.dll")))
+        return 0;
+    protect_log("[PROTECT] %s is redirected outside the system modules\n", name);
+    return 1;
+}
+"""
+
+
+HELPERS["memory"] = r"""
+static int protect_read(const void *address, void *out, size_t size) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), address, out, size, &got) && got == size;
+}
+"""
+
+
+DETECTORS = {d.key: d for d in (
+    Detector(
         key="api_debugger",
         label="IsDebuggerPresent",
         category="debug",
         weight=5,
-        includes=["<windows.h>"],
-        globals_code="",
-        function_code=r"""
-static int dad_api_debugger_present(void) {
+        group="debugger_attached",
+        schedule="light",
+        call="protect_check_api_debugger()",
+        code=r"""
+static int protect_check_api_debugger(void) {
     return IsDebuggerPresent() ? 1 : 0;
 }
-""",
-        call_expr="dad_api_debugger_present()",
-    ),
+"""),
 
-    "debug_registers": Detector(
+
+
+    Detector(
+        key="remote_debugger",
+        label="CheckRemoteDebuggerPresent",
+        category="debug",
+        weight=5,
+        group="debugger_attached",
+        schedule="light",
+        call="protect_check_remote_debugger()",
+        code=r"""
+static int protect_check_remote_debugger(void) {
+    BOOL present = FALSE;
+    if (!CheckRemoteDebuggerPresent(GetCurrentProcess(), &present)) return -1;
+    return present ? 1 : 0;
+}
+"""),
+
+
+
+
+    Detector(
         key="debug_registers",
         label="Debug registers",
         category="debug",
         weight=4,
-        includes=["<windows.h>"],
-        globals_code="",
-        function_code=r"""
-static int dad_check_debug_registers(void) {
-    CONTEXT ctx;
-    ZeroMemory(&ctx, sizeof(ctx));
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext(GetCurrentThread(), &ctx)) {
-        return 0;
+        call="protect_check_debug_registers()",
+        code=r"""
+static int protect_check_debug_registers(void) {
+    DWORD self = GetCurrentThreadId(), process = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    THREADENTRY32 te;
+    int inspected = 0, found = 0;
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            CONTEXT context;
+            BOOL ok;
+            if (te.th32OwnerProcessID != process) continue;
+            ZeroMemory(&context, sizeof(context));
+            context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (te.th32ThreadID == self) {
+                ok = GetThreadContext(GetCurrentThread(), &context);
+            } else {
+                HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                if (!thread) continue;
+                ok = FALSE;
+                if (SuspendThread(thread) != (DWORD)-1) {
+                    ok = GetThreadContext(thread, &context);
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
+            }
+            if (!ok) continue;
+            inspected++;
+            if (context.Dr0 || context.Dr1 || context.Dr2 || context.Dr3) found = 1;
+        } while (!found && Thread32Next(snap, &te));
     }
-    if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3) {
-        return 1;
-    }
-    return 0;
+    CloseHandle(snap);
+    return found ? 1 : (inspected ? 0 : -1);
 }
-""",
-        call_expr="dad_check_debug_registers()",
-    ),
+"""),
 
-    "debugger_process": Detector(
+
+
+    Detector(
         key="debugger_process",
         label="Debugger process detected",
         category="debug",
         weight=4,
-        includes=["<windows.h>", "<tlhelp32.h>", "<string.h>"],
-        globals_code="",
-        function_code=r"""
-static int dad_is_debugger_process_running(void) {
-    static const char *debuggers[] = {
-        "x64dbg.exe", "x32dbg.exe", "windbg.exe", "ollydbg.exe"
+        helpers=("processes",),
+        call="protect_check_debugger_process()",
+        code=r"""
+static int protect_check_debugger_process(void) {
+    static const wchar_t *const names[] = {
+        L"x64dbg.exe", L"x32dbg.exe", L"windbg.exe", L"ollydbg.exe"
     };
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return 0;
-
-    PROCESSENTRY32 pe;
-    pe.dwSize = sizeof(PROCESSENTRY32);
-
-    if (Process32First(snapshot, &pe)) {
-        do {
-            for (size_t i = 0; i < sizeof(debuggers) / sizeof(debuggers[0]); i++) {
-                if (_stricmp(pe.szExeFile, debuggers[i]) == 0) {
-                    CloseHandle(snapshot);
-                    return 1;
-                }
-            }
-        } while (Process32Next(snapshot, &pe));
-    }
-    CloseHandle(snapshot);
-    return 0;
+    return protect_process_running(names, (int)(sizeof(names) / sizeof(names[0])));
 }
-""",
-        call_expr="dad_is_debugger_process_running()",
-    ),
+"""),
 
-    "parent_process": Detector(
+
+
+    Detector(
         key="parent_process",
         label="Parent process",
         category="debug",
         weight=4,
-        includes=["<windows.h>", "<tlhelp32.h>", "<string.h>"],
-        globals_code=_PARENT_HELPER,
-        function_code=r"""
-static int dad_is_suspicious_parent(void) {
-    DWORD pid = GetCurrentProcessId();
-    DWORD ppid = dad_get_parent_pid(pid);
-
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return 1;
-
-    PROCESSENTRY32 pe;
-    pe.dwSize = sizeof(PROCESSENTRY32);
-
-    if (Process32First(snapshot, &pe)) {
-        do {
-            if (pe.th32ProcessID == ppid) {
-                int normal = (_stricmp(pe.szExeFile, "explorer.exe") == 0 ||
-                              _stricmp(pe.szExeFile, "cmd.exe") == 0);
-                CloseHandle(snapshot);
-                return normal ? 0 : 1;
-            }
-        } while (Process32Next(snapshot, &pe));
-    }
-    CloseHandle(snapshot);
-    return 1;
+        group="unusual_parent",
+        schedule="startup",
+        helpers=("processes", "parent"),
+        call="parent_check_parent_process()",
+        code=r"""
+static int protect_check_parent_process(void) {
+     static const wchar_t *const expected[] = {
+        L"explorer.exe", L"cmd.exe", L"powershell.exe", L"pwsh.exe"
+    };
+    wchar_t name[MAX_PATH];
+    DWORD pid;
+    int found = protect_parent(&pid, name);
+    if (found <= 0) return found;
+    return protect_name_matches(name, expected, (int)(sizeof(expected) / sizeof(expected[0]))) ? 0 : 1;
 }
-""",
-        call_expr="dad_is_suspicious_parent()",
-    ),
+"""),
+    
+    
 
-    "timing": Detector(
-        key="timing",
-        label="Time",
-        category="debug",
-        weight=2,
-        includes=["<windows.h>"],
-        globals_code=r"""
-static FILETIME dad_start_time, dad_end_time;
-""",
-        function_code=r"""
-static int dad_timing_check(void) {
-    GetSystemTimeAsFileTime(&dad_end_time);
-    ULONGLONG start = ((ULONGLONG)dad_start_time.dwHighDateTime << 32) | dad_start_time.dwLowDateTime;
-    ULONGLONG end   = ((ULONGLONG)dad_end_time.dwHighDateTime   << 32) | dad_end_time.dwLowDateTime;
-    ULONGLONG elapsed_ms = (end - start) / 10000; /* 100ns -> ms */
-    return elapsed_ms > DAD_TIMING_THRESHOLD_MS;
-}
-""",
-        call_expr="dad_timing_check()",
-    ),
-
-    "inline_hook": Detector(
+    Detector(
         key="inline_hook",
         label="Inline hook",
         category="instrumentation",
         weight=5,
-        includes=["<windows.h>", "<psapi.h>", "<stdint.h>"],
-        globals_code=_HOOK_HELPERS,
-        function_code=r"""
-static int dad_is_api_hooked(void) {
-    HMODULE k32   = GetModuleHandleA("kernel32.dll");
-    HMODULE kbase = GetModuleHandleA("kernelbase.dll");
-    int hooked = 0;
-    hooked |= dad_check_function(DAD_HOOK_TARGET_API, k32, k32, kbase);
-    hooked |= dad_check_function(DAD_HOOK_TARGET_API, kbase, kbase, k32);
-    return hooked ? 1 : 0;
+        schedule="light",
+        helpers=("memory", "hooks"),
+        call="protect_check_inline_hook()",
+        code=r"""
+static int protect_check_inline_hook(void) {
+    static const char *const names[] = PROTECT_HOOK_TARGETS;
+    HMODULE modules[2];
+    int resolved = 0;
+    modules[0] = GetModuleHandleW(L"kernel32.dll");
+    modules[1] = GetModuleHandleW(L"kernelbase.dll");
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        int known = 0;
+        for (int m = 0; m < 2; m++) {
+            int result = modules[m] ? protect_function_hooked(modules[m], names[i]) : -1;
+            if (result > 0) return 1;
+            if (result == 0) known = 1;
+        }
+        if (!known) protect_log("[PROTECT] cannot inspect %s\n", names[i]);
+        resolved += known;
+    }
+    return resolved ? 0 : -1;
 }
-""",
-        call_expr="dad_is_api_hooked()",
-    ),
+"""),
 
-    "frida_process": Detector(
+
+    
+    Detector(
         key="frida_process",
         label="Frida process detected",
         category="instrumentation",
         weight=4,
-        includes=["<windows.h>", "<tlhelp32.h>", "<string.h>"],
-        globals_code="",
-        function_code=r"""
-static int dad_is_frida_running(void) {
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnapshot == INVALID_HANDLE_VALUE) return 0;
-
-    PROCESSENTRY32 pe;
-    pe.dwSize = sizeof(PROCESSENTRY32);
-
-    if (Process32First(hSnapshot, &pe)) {
-        do {
-            if (_stricmp(pe.szExeFile, "frida-server.exe") == 0 ||
-                _stricmp(pe.szExeFile, "frida.exe") == 0 ||
-                _stricmp(pe.szExeFile, "frida-helper.exe") == 0) {
-                CloseHandle(hSnapshot);
-                return 1;
-            }
-        } while (Process32Next(hSnapshot, &pe));
-    }
-    CloseHandle(hSnapshot);
-    return 0;
+        group="frida_on_machine",
+        helpers=("processes",),
+        call="protect_check_frida_process()",
+        code=r"""
+static int protect_check_frida_process(void) {
+    static const wchar_t *const names[] = { L"frida.exe", L"frida-*" };
+    return protect_process_running(names, 2);
 }
-""",
-        call_expr="dad_is_frida_running()",
-    ),
+"""),
 
-    "frida_module": Detector(
+
+
+    Detector(
         key="frida_module",
         label="Frida module loaded",
         category="instrumentation",
         weight=5,
-        includes=["<windows.h>", "<tlhelp32.h>", "<string.h>"],
-        globals_code=r"""
-static const char *dad_frida_indicators[] = { "frida", "gadget", "gum", "frida-agent" };
-static const int dad_frida_indicator_count =
-    sizeof(dad_frida_indicators) / sizeof(dad_frida_indicators[0]);
-
-static int dad_contains_frida_indicator(const char *text) {
-    for (int i = 0; i < dad_frida_indicator_count; i++) {
-        if (strstr(text, dad_frida_indicators[i]) != NULL) return 1;
-    }
-    return 0;
-}
-""",
-        function_code=r"""
-static int dad_detect_frida_modules(void) {
-    DWORD pid = GetCurrentProcessId();
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snapshot == INVALID_HANDLE_VALUE) return 0;
-
-    MODULEENTRY32 me;
-    me.dwSize = sizeof(me);
+        group="frida_in_process",
+        helpers=("modules",),
+        call="protect_check_frida_module()",
+        code=r"""
+static int protect_check_frida_module(void) {
+    HANDLE snap = protect_module_snapshot(GetCurrentProcessId());
+    HMODULE self = GetModuleHandleW(NULL);
+    MODULEENTRY32W me;
     int found = 0;
-
-    if (Module32First(snapshot, &me)) {
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
         do {
-            if (dad_contains_frida_indicator(me.szModule) ||
-                dad_contains_frida_indicator(me.szExePath)) {
-                found = 1;
-                break;
-            }
-        } while (Module32Next(snapshot, &me));
+            if (me.hModule == self) continue;
+            CharLowerW(me.szModule);
+            if (wcsstr(me.szModule, L"frida")) found = 1;
+        } while (!found && Module32NextW(snap, &me));
     }
-    CloseHandle(snapshot);
+    CloseHandle(snap);
     return found;
 }
-""",
-        call_expr="dad_detect_frida_modules()",
-    ),
-}
+"""),
 
-ALL_KEYS = list(DETECTORS.keys())
-DEBUG_KEYS = [k for k, d in DETECTORS.items() if d.category == "debug"]
-INSTRUMENTATION_KEYS = [k for k, d in DETECTORS.items() if d.category == "instrumentation"]
+   Detector(
+        key="timing",
+        label="Time",
+        category="debug",
+        weight=2,
+        call="protect_check_timing()",
+        code=r"""
+static LARGE_INTEGER protect_scan_started;
+
+static int protect_check_timing(void) {
+    LARGE_INTEGER now, frequency;
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&now)) return -1;
+    return (now.QuadPart - protect_scan_started.QuadPart) * 1000 / frequency.QuadPart > PROTECT_TIMING_THRESHOLD_MS;
+}
+"""),
+)}
+
+ALL_KEYS = list(DETECTORS)
+
