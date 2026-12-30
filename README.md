@@ -1,4 +1,4 @@
-# dad_hardener
+# Bulwark-outdated
 
 A Python source-to-source hardening tool for Windows C programs. It implements
 the adaptive, multi-indicator dynamic-analysis detection framework from:
@@ -10,7 +10,7 @@ the adaptive, multi-indicator dynamic-analysis detection framework from:
 >
 > Reference C implementation: https://github.com/sabrikm/Dynamic_Analysis_Detection
 
-Given a `.c` file, `dad_hardener` injects the paper's eight runtime
+Given a `.c` file, `bulwark` injects the paper's eight runtime
 indicators (anti-debugging + anti-instrumentation), a weighted
 confidence-score aggregator (the paper's Eq. 1), and a three-tier adaptive
 response (low / medium / high), then writes out a hardened `.c` file you
