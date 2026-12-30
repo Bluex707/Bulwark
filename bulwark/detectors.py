@@ -102,6 +102,13 @@ static HANDLE protect_module_snapshot(DWORD pid) {
 }
 """
 
+HELPERS["memory"] = r"""
+static int protect_read(const void *address, void *out, size_t size) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), address, out, size, &got) && got == size;
+}
+"""
+
 
 HELPERS["hooks"] = r"""
 static int protect_jump_target(const unsigned char *function, void **target) {
@@ -157,13 +164,6 @@ static int protect_function_hooked(HMODULE module, const char *name) {
 }
 """
 
-
-HELPERS["memory"] = r"""
-static int protect_read(const void *address, void *out, size_t size) {
-    SIZE_T got = 0;
-    return ReadProcessMemory(GetCurrentProcess(), address, out, size, &got) && got == size;
-}
-"""
 
 
 DETECTORS = {d.key: d for d in (
