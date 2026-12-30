@@ -21,7 +21,7 @@ in `third_party/`.
 ## Quick start
 
 ```bash
-python -m winprotect examples/license_check.c -o out.c
+python -m bulwark examples/license_check.c -o out.c
 x86_64-w64-mingw32-gcc out.c -o out.exe
 ```
 
