@@ -7,25 +7,25 @@ int add(int a, int b) {
 #define subtract_decoy() add(a, b)
 
 int subtract(int a, int b) {
-/* DAD_PROTECT level=low action=decoy decoy=subtract_decoy */
+/* PROTECT level=low action=decoy decoy=subtract_decoy */
     return a - b;
-/* DAD_PROTECT_END */
+/* PROTECT_END */
 }
 
  
 
 int multiply(int a, int b) {
-/* DAD_PROTECT level=low action=skip */
+/* PROTECT level=low action=skip */
     return a * b;
-/* DAD_PROTECT_END */
+/* PROTECT_END */
 }
 
 
 
 double divide(int a, int b) {
-/* DAD_PROTECT level=low action=terminate */
+/* PROTECT level=low action=terminate */
     return (double)a / b;
-/* DAD_PROTECT_END */
+/* PROTECT_END */
 }
 
 
