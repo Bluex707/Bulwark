@@ -103,6 +103,15 @@ static HANDLE protect_module_snapshot(DWORD pid) {
 """
 
 
+
+HELPERS["memory"] = r"""
+static int protect_read(const void *address, void *out, size_t size) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), address, out, size, &got) && got == size;
+}
+"""
+
+
 HELPERS["hooks"] = r"""
 static int protect_jump_target(const unsigned char *function, void **target) {
     unsigned char p[16];
@@ -154,14 +163,6 @@ static int protect_function_hooked(HMODULE module, const char *name) {
         return 0;
     protect_log("[PROTECT] %s is redirected outside the system modules\n", name);
     return 1;
-}
-"""
-
-
-HELPERS["memory"] = r"""
-static int protect_read(const void *address, void *out, size_t size) {
-    SIZE_T got = 0;
-    return ReadProcessMemory(GetCurrentProcess(), address, out, size, &got) && got == size;
 }
 """
 
