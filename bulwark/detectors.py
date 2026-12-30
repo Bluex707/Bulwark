@@ -302,7 +302,7 @@ static int protect_check_debugger_fingerprints(void) {
         group="unusual_parent",
         schedule="startup",
         helpers=("processes", "parent"),
-        call="parent_check_parent_process()",
+        call="protect_check_parent_process()",
         code=r"""
 static int protect_check_parent_process(void) {
      static const wchar_t *const expected[] = {
