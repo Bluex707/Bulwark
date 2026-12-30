@@ -111,7 +111,7 @@ def validate(cfg: Config) -> List[Detector]:
     return chosen
 
 
-def parse_attributes(text: str), where: str) -> Tuple[str, str, str]:
+def parse_attributes(text: str, where: str) -> Tuple[str, str, str]:
     values: Dict[str,str] = {}
     for part in text.split():
         key, equals, value = part.partition("=")
