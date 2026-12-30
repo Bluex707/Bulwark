@@ -41,7 +41,7 @@ class Config:
     threshold_low: int = 5
     threshold_high: int = 10
     timing_threshold_ms: int = 60
-    hook_target: List[str] = field(default_factory=lambda: ["CreateFileW"])
+    hook_targets: List[str] = field(default_factory=lambda: ["CreateFileW"])
     on_high: str = "terminate"
     on_high_runtime: str = "same"
     on_medium: str = "log"
@@ -111,7 +111,7 @@ def validate(cfg: Config) -> List[Detector]:
     return chosen
 
 
-def parse_attributes(text: str), where: str) -> Tuple[str, str, str]:
+def parse_attributes(text: str, where: str) -> Tuple[str, str, str]:
     values: Dict[str,str] = {}
     for part in text.split():
         key, equals, value = part.partition("=")
