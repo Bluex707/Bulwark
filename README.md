@@ -33,19 +33,19 @@ hand-wiring the checks into each project.
 python3 -m pip install -e .
 ```
 
-or just run it in place with `python3 -m dad_hardener.harden ...` from the
+or just run it in place with `python3 -m bulwark ...` from the
 repo root (no install needed).
 
 ## Quick start
 
 ```bash
-python -m dad_hardener examples\calc.c -o calc.hardened.c --verbose
+python -m bulwark examples\calc.c -o calc.hardened.c --verbose
 ```
 
 List the indicators and their paper-matched weights:
 
 ```bash
-python3 -m dad_hardener.harden --list-indicators
+python3 -m bulwark.harden --list-indicators
 ```
 
 ```
