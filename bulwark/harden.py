@@ -344,7 +344,7 @@ def print_indicator_table() -> None:
 
 
 def main(argv=None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    args = argument_parser().parse_args(argv)
 
     if args.list_indicators:
         print_indicator_table()
