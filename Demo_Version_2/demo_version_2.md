@@ -1,6 +1,5 @@
 # Bulwark demo
 
-Jan 2, 2027 · @Angelina
 
 ## Setup
 
@@ -188,3 +187,4 @@ The eight original indicators, their weights, and the thresholds of 5 and 10 are
 
 - Frida docs: [Gadget](https://frida.re/docs/gadget/) and [Modes of operation](https://frida.re/docs/modes/). Frida exposes a frida-server-compatible interface on `127.0.0.1:27042` by default.
 - Microsoft Learn: [GetExtendedTcpTable function](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable). Used to list which process is listening on each TCP port.
+
