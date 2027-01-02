@@ -1,7 +1,5 @@
 # Bulwark demo
 
-Jan 2, 2027 · @Angelina
-
 ## Setup
 
 I added four indicators to the framework: Frida agent fingerprints, debugger modules in the parent process, the Frida port check, and `CheckRemoteDebuggerPresent`. I tested against Frida 17.32.3, the [newest version](https://frida.re/news/) as of 2 January 2027.
